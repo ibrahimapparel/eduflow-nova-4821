@@ -3471,7 +3471,7 @@ function renderDataHub(){
   var counts=[["Students",state.students.length],["Fee Payments",state.payments.length],["Expenses",state.expenses.length],["Classes",state.classes.length],["Staff",state.staff.length],["Payslips",state.payroll.length],["Admission Enquiries",state.admissions.length],["Installment Plans",state.instPlans.length]];
   var tiles=counts.map(function(x){ return '<div class="data-tile"><div class="n">'+x[1]+'</div><div class="l">'+x[0]+'</div></div>'; }).join("");
   $("#view-data").innerHTML =
-    panel("p-data-sum","Data in This App Right Now", '<div class="data-grid">'+tiles+'</div><p class="hint" style="margin-top:8px">Data lives in this session. Download a backup before closing if you need to keep changes - restoring a backup brings everything back exactly as exported.</p>')+
+    panel("p-data-sum","Data in This App Right Now", '<div class="data-grid">'+tiles+'</div><p class="hint" style="margin-top:8px">'+(typeof syncStatusText==="function" ? syncStatusText() : "Every change is saved automatically in this browser, so refreshing or closing the tab does not lose it.")+' A downloaded backup is still useful as an extra copy: restoring one brings everything back exactly as exported.</p>')+
     '<div class="grid-2b"><div>'+
     panel("p-data-backup","Full Backup - Export &amp; Restore",
       '<p class="small mut" style="margin:2px 0 10px">One JSON file with everything: settings, classes, students, payments, expenses, staff, payroll, admissions and installment plans.</p>'+
@@ -3587,6 +3587,237 @@ function renderDataHub(){
 
 /* refresh the sidebar so the new modules appear immediately */
 buildNav();
+})();
+</script>
+<script>
+/* ================= SESSION PERSISTENCE + SUPABASE DATA SYNC =================
+   Two fixes live here, added without changing any screen or workflow:
+   1) A successful licensed sign-in is remembered in this browser, so a
+      page refresh (or closing and reopening the tab) returns straight to
+      the app instead of the lock screen. The saved session is re-checked
+      against the licence database on every load: a disabled or expired
+      licence, or a licence key that no longer matches, locks the app
+      again at once. Using the Lock button ends the saved session.
+   2) Every change to the school data (students, classes, fees, payments,
+      admissions, staff, payroll, expenses, installments, settings, theme)
+      is saved automatically to the Supabase table "app_state" - one row
+      per username, holding the full app data as JSON - and loaded back
+      after sign-in, so changes survive refreshes, restarts and devices.
+      A per-user mirror is also kept in this browser as an offline safety
+      net: if the cloud table is unreachable (or has not been created
+      yet), the mirror is what loads, and the cloud copy is updated as
+      soon as saving works again. Newest copy wins, by timestamp. */
+(function(){
+"use strict";
+var SESSION_KEY="eduflow_session_v1";
+var DATA_PREFIX="eduflow_data_v1_";
+var SB_TABLE="app_state";
+var _unlockOrig=unlockApp, _lockOrig=lockApp;
+var sync={ ready:false, user:"", lastSnap:"", dirtyRemote:false, sbWarned:false, state:"unknown", token:"", tokenFor:"" };
+/* The one-time table. Its RLS policies are NOT open: every app_state
+   request carries an "x-sfm-token" header holding a SHA-256 hash of the
+   signed-in username + that school's licence key, and each row stores
+   the same hash in owner_token. Select / insert / update are allowed
+   only when the two match, and there is no delete policy at all - so
+   the public anon key on its own can neither read, change, nor delete
+   any school's saved data; the licence key (which is never in this
+   file) is required to derive the token. */
+var SETUP_SQL="create table if not exists public.app_state (\n  username text primary key,\n  data jsonb not null default '{}'::jsonb,\n  owner_token text not null default '',\n  updated_at timestamptz not null default now()\n);\nalter table public.app_state add column if not exists owner_token text not null default '';\nalter table public.app_state enable row level security;\ndrop policy if exists \"app_state_all\" on public.app_state;\ndrop policy if exists \"app_state_select\" on public.app_state;\ndrop policy if exists \"app_state_insert\" on public.app_state;\ndrop policy if exists \"app_state_update\" on public.app_state;\ncreate policy \"app_state_select\" on public.app_state for select to anon\n  using (owner_token = (current_setting('request.headers', true)::jsonb ->> 'x-sfm-token'));\ncreate policy \"app_state_insert\" on public.app_state for insert to anon\n  with check (owner_token = (current_setting('request.headers', true)::jsonb ->> 'x-sfm-token'));\ncreate policy \"app_state_update\" on public.app_state for update to anon\n  using (owner_token = (current_setting('request.headers', true)::jsonb ->> 'x-sfm-token'))\n  with check (owner_token = (current_setting('request.headers', true)::jsonb ->> 'x-sfm-token'));\nnotify pgrst, 'reload schema';";
+/* Per-user data token: SHA-256 of username + licence key. Computed
+   after sign-in (the licence was just verified against app_users), kept
+   only in memory, and sent as a header on app_state requests so the
+   RLS policies above can scope every row to its own school. */
+function dataToken(){
+  var user=currentUser();
+  var key=(licenseState && licenseState.licenceKey) || "";
+  var id=user+"::"+key;
+  if(sync.token && sync.tokenFor===id) return Promise.resolve(sync.token);
+  return sha256Hex(user+"::sfm-data::"+key).then(function(h){ sync.token=h; sync.tokenFor=id; return h; });
+}
+/* Truthful one-line status, also shown on the Data & Backup screen.
+   "Cloud" is only claimed after a real read or write to Supabase has
+   succeeded in this session - never before. */
+window.syncStatusText=function(){
+  if(sync.state==="cloud") return "Every change saves automatically to the cloud database and loads again when you sign in - refreshing, closing the tab, or switching device does not lose it.";
+  if(sync.state==="missing") return "Cloud saving is not switched on yet: the one-time data table has not been created in Supabase (see the setup notice at the top of the app). Until then, every change is saved in this browser only, so refreshing does not lose it, but it will not appear on another device.";
+  return "Every change is saved automatically in this browser, so refreshing or closing the tab does not lose it. Cloud saving switches on once the database check completes.";
+};
+function hideSetupBanner(){ var b=document.getElementById("cloudSetupNotice"); if(b) b.remove(); }
+function showSetupBanner(){
+  if(document.getElementById("cloudSetupNotice")) return;
+  var host=document.querySelector("#content"); if(!host) return;
+  var div=document.createElement("div");
+  div.id="cloudSetupNotice"; div.className="demo-banner"; div.style.margin="14px 14px 0";
+  div.innerHTML='<div class="demo-title">One-time cloud setup needed - changes are only saving in this browser until this is done</div>'+
+    '<p>Cloud saving needs one small table in this deployment\'s Supabase project. Open the Supabase dashboard for this project, go to <b>SQL Editor</b>, paste this SQL and press <b>Run</b> - once only. Then press "I\'ve run the SQL - check again" below. The SQL\'s security policies lock every saved row to this school\'s own licence, so the public key alone cannot read or change the data, and deleting rows is not allowed at all.</p>'+
+    '<textarea id="cloudSetupSql" readonly rows="9" style="width:100%;font-family:monospace;font-size:11px;padding:8px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--text)"></textarea>'+
+    '<div class="toolbar" style="margin-top:8px"><button class="btn" id="cloudSetupCopy" type="button">Copy SQL</button>'+
+    '<button class="btn btn-primary" id="cloudSetupRecheck" type="button">I\'ve run the SQL - check again</button></div>';
+  host.insertBefore(div, host.firstChild);
+  var ta=document.getElementById("cloudSetupSql"); if(ta) ta.value=SETUP_SQL;
+  var cp=document.getElementById("cloudSetupCopy");
+  if(cp) cp.addEventListener("click", function(){
+    var t=document.getElementById("cloudSetupSql");
+    function done(){ toast("SQL copied. Paste it in Supabase - SQL Editor and press Run."); }
+    if(navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText(t.value).then(done, function(){ t.select(); document.execCommand("copy"); done(); }); }
+    else { t.select(); document.execCommand("copy"); done(); }
+  });
+  var rc=document.getElementById("cloudSetupRecheck");
+  if(rc) rc.addEventListener("click", function(){
+    hideSetupBanner(); sync.sbWarned=false; sync.state="unknown";
+    startSync(currentUser());
+    setTimeout(function(){ if(sync.state==="cloud") toast("Cloud saving is on - changes now save to Supabase."); }, 600);
+  });
+}
+
+function sbBase(){ return String(SFM_SUPABASE_URL).replace(/\/+$/,""); }
+function sbHeaders(extra){
+  var h={ "apikey":SFM_SUPABASE_ANON_KEY, "Authorization":"Bearer "+SFM_SUPABASE_ANON_KEY, "Accept":"application/json" };
+  if(extra) for(var k in extra) h[k]=extra[k];
+  return h;
+}
+function currentUser(){ return (licenseState && licenseState.user) || sync.user || ""; }
+
+/* ---------- full app data <-> plain JSON ---------- */
+function serialize(){
+  var raw={ app:"School Fee Manager", version:2,
+    settings:state.settings, bank:state.bank,
+    classes:state.classes, students:state.students, payments:state.payments, expenses:state.expenses,
+    staff:state.staff, payroll:state.payroll, admissions:state.admissions,
+    instPlans:state.instPlans, instPayments:state.instPayments,
+    seq:{ admSeq:state.admSeq, rcpSeq:state.rcpSeq, staffSeq:state.staffSeq||0, paySeq:state.paySeq||0,
+          enqSeq:state.enqSeq||0, instSeq:state.instSeq||0, instRcpSeq:state.instRcpSeq||0 },
+    theme:{ mode:state.themeMode, preset:state.themePreset, custom:state.customTheme,
+            brandHSL:state.brandHSL, logoColorHex:state.logoColorHex },
+    uiTheme: document.documentElement.getAttribute("data-theme")||"light" };
+  return JSON.parse(JSON.stringify(raw));
+}
+function applyData(d){
+  if(!d || typeof d!=="object") return;
+  if(d.settings) state.settings=Object.assign(state.settings, d.settings);
+  ["classes","students","payments","expenses","staff","payroll","admissions","instPlans","instPayments"].forEach(function(k){
+    if(Array.isArray(d[k])) state[k]=d[k];
+  });
+  if(d.bank) state.bank=d.bank;
+  if(d.seq){ ["admSeq","rcpSeq","staffSeq","paySeq","enqSeq","instSeq","instRcpSeq"].forEach(function(k){
+    if(typeof d.seq[k]==="number") state[k]=d.seq[k];
+  }); }
+  state.students.forEach(function(s){ var n=parseInt(String(s.id).replace(/\D/g,""),10); if(n>state.admSeq) state.admSeq=n; });
+  if(d.theme){
+    if(d.theme.mode) state.themeMode=d.theme.mode;
+    if(d.theme.preset) state.themePreset=d.theme.preset;
+    if(d.theme.custom) state.customTheme=d.theme.custom;
+    state.brandHSL=d.theme.brandHSL||null;
+    state.logoColorHex=d.theme.logoColorHex||"";
+  }
+  if(d.uiTheme) setTheme(d.uiTheme);
+}
+function refreshView(){
+  try{ applyBranding(); applyLanguage(); extractLogoColors(); buildNav(); showView(state.view||"dashboard"); }catch(e){}
+}
+
+/* ---------- browser mirror (offline safety net) ---------- */
+function saveMirror(user, data){
+  try{ localStorage.setItem(DATA_PREFIX+user, JSON.stringify({ savedAt:new Date().toISOString(), data:data })); }catch(e){}
+}
+function readMirror(user){
+  try{ var m=JSON.parse(localStorage.getItem(DATA_PREFIX+user)||"null"); return (m && m.data) ? m : null; }catch(e){ return null; }
+}
+
+/* ---------- Supabase app_state table ---------- */
+function tableMissingWarn(){
+  sync.state="missing"; showSetupBanner();
+  if(sync.sbWarned) return; sync.sbWarned=true;
+  if(window.console) console.warn("[EduFlow] Supabase table 'app_state' was not found. Create it once with the SQL in the setup notice at the top of the app (its RLS policies scope each row to the school's own licence token; there is no open policy and no delete) to enable cloud saving; until then changes are kept in this browser.");
+  toast("Cloud data table not found - changes are being kept in this browser for now. See the setup notice at the top of the app to switch on cloud saving.");
+}
+function cloudOk(){ if(sync.state!=="cloud"){ sync.state="cloud"; } hideSetupBanner(); }
+function fetchRemote(user){
+  return dataToken().then(function(token){
+    return fetch(sbBase()+"/rest/v1/"+SB_TABLE+"?select=data,updated_at&username=eq."+encodeURIComponent(user)+"&limit=1", { headers: sbHeaders({ "x-sfm-token":token }) });
+  })
+    .then(function(r){ if(!r.ok){ var e=new Error("load failed "+r.status); e.status=r.status; throw e; } cloudOk(); return r.json(); })
+    .then(function(rows){ return (rows && rows.length) ? rows[0] : null; });
+}
+function pushRemote(user, data, keepalive){
+  return dataToken().then(function(token){
+    var body=JSON.stringify({ username:user, data:data, owner_token:token, updated_at:new Date().toISOString() });
+    return fetch(sbBase()+"/rest/v1/"+SB_TABLE, { method:"POST",
+        headers: sbHeaders({ "Content-Type":"application/json", "Prefer":"resolution=merge-duplicates,return=minimal", "x-sfm-token":token }),
+        body:body, keepalive: !!keepalive });
+  })
+    .then(function(r){ if(!r.ok){ var e=new Error("save failed "+r.status); e.status=r.status; throw e; } sync.dirtyRemote=false; cloudOk(); })
+    .catch(function(e){ sync.dirtyRemote=true; if(e && e.status===404) tableMissingWarn(); });
+}
+
+/* ---------- load on sign-in, then watch for changes ---------- */
+function startSync(user){
+  if(!user) return;
+  sync.user=user; sync.ready=false;
+  var mirror=readMirror(user);
+  var mirrorTime=mirror ? (Date.parse(mirror.savedAt)||0) : 0;
+  if(mirror){ applyData(mirror.data); refreshView(); }
+  if(!supabaseConfigured()){ sync.ready=true; sync.lastSnap=JSON.stringify(serialize()); return; }
+  fetchRemote(user).then(function(row){
+    if(row && row.data){
+      var rt=Date.parse(row.updated_at)||0;
+      if(!mirror || rt>=mirrorTime){ applyData(row.data); refreshView(); }
+      else pushRemote(user, serialize()); /* browser mirror is newer - send it up */
+    } else {
+      pushRemote(user, serialize()); /* first sign-in: create this user's cloud row */
+    }
+    sync.ready=true; sync.lastSnap=JSON.stringify(serialize());
+  }).catch(function(e){
+    if(e && e.status===404) tableMissingWarn();
+    sync.ready=true; sync.lastSnap=JSON.stringify(serialize());
+  });
+}
+function flushNow(keepalive){
+  if(!sync.ready || document.body.classList.contains("locked")) return;
+  var user=currentUser(); if(!user) return;
+  var obj=serialize(), snap=JSON.stringify(obj);
+  if(snap!==sync.lastSnap){ sync.lastSnap=snap; saveMirror(user, obj); pushRemote(user, obj, keepalive); }
+  else if(sync.dirtyRemote){ pushRemote(user, obj, keepalive); }
+}
+setInterval(function(){ flushNow(false); }, 1200);
+document.addEventListener("visibilitychange", function(){ if(document.visibilityState==="hidden") flushNow(true); });
+window.addEventListener("beforeunload", function(){ flushNow(true); });
+
+/* ---------- saved login session ---------- */
+function saveSession(info){
+  try{ localStorage.setItem(SESSION_KEY, JSON.stringify({ mode:info.mode, user:info.user||"", licenceKey:info.licenceKey||"", expiresAt:info.expiresAt||"", school:info.school||"", savedAt:Date.now() })); }catch(e){}
+}
+function readSession(){
+  try{ var s=JSON.parse(localStorage.getItem(SESSION_KEY)||"null"); return (s && s.user) ? s : null; }catch(e){ return null; }
+}
+function clearSession(){ try{ localStorage.removeItem(SESSION_KEY); }catch(e){} }
+
+unlockApp=function(info){
+  _unlockOrig(info);
+  if(info && info.mode==="licensed"){ saveSession(info); startSync(info.user); }
+  else if(info && info.mode==="demo"){ saveSession({ mode:"demo", user:"demo" }); startSync("demo"); }
+};
+lockApp=function(){ clearSession(); sync.ready=false; _lockOrig(); };
+var lockBtnEl=document.querySelector("#lockBtn");
+if(lockBtnEl) lockBtnEl.addEventListener("click", function(){ clearSession(); sync.ready=false; });
+
+/* ---------- restore the session on page load ---------- */
+(function restoreSession(){
+  var s=readSession(); if(!s) return;
+  if(s.mode==="licensed"){
+    if(licenceExpired(s.expiresAt)){ clearSession(); return; }
+    unlockApp({ mode:"licensed", user:s.user, licenceKey:s.licenceKey, expiresAt:s.expiresAt, school:s.school });
+    fetchAppUser(s.user).then(function(row){
+      var bad = !row
+        || String(row.licence_key||"").trim().toUpperCase()!==String(s.licenceKey||"").trim().toUpperCase()
+        || String(row.status||"Active").toLowerCase()!=="active"
+        || licenceExpired(row.expires_at);
+      if(bad){ clearSession(); sync.ready=false; _lockOrig(); toast("Your saved session could not be re-verified. Please sign in again."); }
+    }).catch(function(){ /* offline or unreachable - keep the restored session */ });
+  } else if(s.mode==="demo" && !supabaseConfigured()){
+    unlockApp({ mode:"demo" });
+  }
+})();
 })();
 </script>
 </body>
