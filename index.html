@@ -2556,8 +2556,8 @@ function renderSettings(){
    only as a SHA-256 hash, together with the licence key, an
    Active/Disabled status and an expiry date. Login stops automatically
    after the expiry date, and a Disabled status blocks login at once. */
-var SFM_SUPABASE_URL = (typeof window!=="undefined" && window.SFM_SUPABASE_URL) || "https://nfenbykwdjfaoftctjdg.supabase.co";
-var SFM_SUPABASE_ANON_KEY = (typeof window!=="undefined" && window.SFM_SUPABASE_ANON_KEY) || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5mZW5ieWt3ZGpmYW9mdGN0amRnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYzNzQ4NTIsImV4cCI6MjExMTk1MDg1Mn0.wD0Tk0C1mry1465ibT0h5PGiU_oIHX3oma1UcGcSyNM";
+var SFM_SUPABASE_URL = (typeof window!=="undefined" && window.SFM_SUPABASE_URL) || "https://tamgsneulcmfdxgyhlib.supabase.co";
+var SFM_SUPABASE_ANON_KEY = (typeof window!=="undefined" && window.SFM_SUPABASE_ANON_KEY) || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InRhbWdzbmV1bGNtZmR4Z3lobGliIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYzOTI4MTQsImV4cCI6MjExMTk2ODgxNH0.1hpra0biYDZBaWNHZD2NidsxZw4Pi4h_Cwrt1Wyrbf4";
 var licenseState = { mode:"demo", user:"", licenceKey:"", expiresAt:"", school:"" };
 function supabaseConfigured(){ return !!(SFM_SUPABASE_URL && SFM_SUPABASE_ANON_KEY); }
 function utf8Bytes(str){ var u=unescape(encodeURIComponent(str)); var arr=new Uint8Array(u.length); for(var i=0;i<u.length;i++) arr[i]=u.charCodeAt(i); return arr; }
